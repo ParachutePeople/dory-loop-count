@@ -35,7 +35,7 @@ Sampling: temperature 1.0, top-p 0.95, nothing else; at most 8,192 tokens; reque
 | 2 loops, true | `--override-kv dory2.num_loops=int:2,dory2.loop_conditioning.max_loops=int:4` |
 | 2 loops told 4 | `--override-kv dory2.num_loops=int:2,dory2.loop_conditioning.max_loops=int:2` |
 
-"1 loop told 3" and "output block only" need a code change. For "1 loop told 4" we read progress 1 and budget 1 back from the running model; the other rows follow from the same formula in its source.
+"1 loop told 3" and "output block only" need a code change. We ran four of the rows, all but "1 loop told 2", and read the progress and the budget back from the running model: they were the intended ones in all four.
 
 `scripts/dorycpu.cpp` sets the same two values through llama.cpp's public interface, answers many tasks side by side on the processor, and prints the progress and budget it reads back from the running model. It contains no llama.cpp code. Build it against the fork:
 
@@ -44,4 +44,4 @@ g++ -O3 -march=native -fopenmp -std=c++17 -I llama.cpp/include -I llama.cpp/ggml
 ./dorycpu MODEL.gguf LOOPS MAX_LOOPS TASKDIR OUTDIR 40 8 8192 9001
 ```
 
-`TASKDIR` holds `list.txt` (one name a line) and one `NAME.txt` with the raw prompt for each.
+`TASKDIR` holds `list.txt` (one name a line) and one `NAME.txt` with the raw prompt for each. We ran 40 GSM8K tasks this way, with LOOPS and MAX_LOOPS 1 1, 1 4, 2 2 and 2 4: about 3 hours for the four on 8 processor cores. `python3 scripts/analyze_llama_cpp.py results/llama_cpp.csv results/answers.csv` prints the tables of `results/llama_cpp.md`.

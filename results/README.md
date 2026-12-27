@@ -2,6 +2,7 @@
 
 - `answers.csv`: one row an answer, 1,511 in all, without the text. `task_number` is the row in the source file, counted from 0. `finished` is "no" when the answer reached the limit of 8,192 tokens, thinking included; no such answer was right.
 - `tables.md`: made from it by `scripts/analyze.py`.
+- `llama_cpp.csv` and `llama_cpp.md`: the same test in an unpatched llama.cpp, 160 answers, 40 GSM8K tasks. Same columns and names of settings.
 
 | Setting in the CSV | Loops run | Number told | Loops get (progress, budget) | Output block gets |
 |---|---|---|---|---|
