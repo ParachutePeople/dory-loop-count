@@ -1,0 +1,166 @@
+Test-only change to Basalt (https://github.com/jesdga95/basalt, MIT license, see LICENSE there): tells Dory 2.0 a loop number other than the one it runs.
+The context lines below are Basalt's code. The added lines are ours.
+Applies to pull request 4612 (Dory 2.0), commit 6f4b55b5f. The results were made with that commit merged with main at 7f694055b, plus this patch.
+  BASALT_DORY_LOOP_LABEL=1..4   loops and output block are told this number (the progress stays the true one)
+  BASALT_DORY_OUT_LABEL=1..4    only the output block is told this number
+
+diff --git a/src/models/dory2/forward.cpp b/src/models/dory2/forward.cpp
+index afb72fc46..3d0ad76a4 100644
+--- a/src/models/dory2/forward.cpp
++++ b/src/models/dory2/forward.cpp
+@@ -891,7 +891,8 @@ bool Forward::forward(Cache& c, const int32_t* tokens, int rows, int64_t pos, fl
+         }
+ 
+         // The output block, on the state, with the last loop's conditioning.
+-        const float* row_out = w_.loop_table + (size_t) LoopShape::row(lcond, lcond - 1) * p.ls.row_floats();
++        const int lout = w_.out_label ? w_.out_label : lcond;
++        const float* row_out = w_.loop_table + (size_t) LoopShape::row(lout, lout - 1) * p.ls.row_floats();
+         if (cudaMemcpyAsync(x, state, (size_t) rows * D * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+             err = "run: copying the state to the output block";
+             return false;
+diff --git a/src/models/dory2/loop_table.cpp b/src/models/dory2/loop_table.cpp
+index e7b7cb7bf..3a67209b7 100644
+--- a/src/models/dory2/loop_table.cpp
++++ b/src/models/dory2/loop_table.cpp
+@@ -50,18 +50,18 @@ std::string check_loop_weights(const LoopShape& s, const LoopWeights& w) {
+     return {};
+ }
+ 
+-void loop_conditioning(const LoopShape& s, const LoopWeights& w, int n, int k, float* c) {
++void loop_conditioning(const LoopShape& s, const LoopWeights& w, int n, int k, float* c, int label) {
+     const int half = s.cond / 2;
+     const int mx = s.max_loops;
+     std::vector<float> x((size_t) 2 * s.cond), h((size_t) s.cond);
+     emb((float) (k + 1) / (float) n, half, x.data());
+-    emb((float) std::min(n, mx) / (float) mx, half, x.data() + s.cond);
++    emb((float) std::min(label > 0 ? label : n, mx) / (float) mx, half, x.data() + s.cond);
+     lin(w.mlp0, x.data(), h.data());
+     for (float& v : h) v = v / (1.f + std::exp(-v));   // silu
+     lin(w.mlp2, h.data(), c);
+ }
+ 
+-bool build_loop_table(const LoopShape& s, const LoopWeights& w, float* out, std::string& err) {
++bool build_loop_table(const LoopShape& s, const LoopWeights& w, float* out, std::string& err, int label) {
+     err = check_loop_weights(s, w);
+     if (!err.empty()) return false;
+     const size_t rf = s.row_floats();
+@@ -69,7 +69,7 @@ bool build_loop_table(const LoopShape& s, const LoopWeights& w, float* out, std:
+     for (int n = 1; n <= s.default_loops; ++n) {
+         for (int k = 0; k < n; ++k) {
+             float* r = out + (size_t) LoopShape::row(n, k) * rf;
+-            loop_conditioning(s, w, n, k, c.data());
++            loop_conditioning(s, w, n, k, c.data(), label);
+             for (int j = 0; j < s.n_cond; ++j) {
+                 const CondHeads& ch = w.layers[(size_t) j];
+                 lin(ch.gamma, c.data(), r + s.scale_off(j));
+diff --git a/src/models/dory2/loop_table.hpp b/src/models/dory2/loop_table.hpp
+index 46e1240a1..f13092a21 100644
+--- a/src/models/dory2/loop_table.hpp
++++ b/src/models/dory2/loop_table.hpp
+@@ -72,11 +72,12 @@ inline LoopShape loop_shape(const Geometry& g) {
+ /// Checks the head shapes of `w` against `s`. Empty when they fit.
+ std::string check_loop_weights(const LoopShape& s, const LoopWeights& w);
+ 
+-/// The conditioning vector c (s.cond floats) of loop k of n loops, for the tests and for one-off use.
+-void loop_conditioning(const LoopShape& s, const LoopWeights& w, int n, int k, float* c);
++/// The conditioning vector c (s.cond floats) of loop k of n loops, for the tests and for one-off use. `label` (test only):
++/// the loop total the model is told instead of n; its progress stays the true (k + 1) / n.
++void loop_conditioning(const LoopShape& s, const LoopWeights& w, int n, int k, float* c, int label = 0);
+ 
+ /// Fills `out` (s.table_floats(s.default_loops) floats) with every row for n = 1..default_loops. False with `err` when
+-/// the weights do not fit the shape.
+-bool build_loop_table(const LoopShape& s, const LoopWeights& w, float* out, std::string& err);
++/// the weights do not fit the shape. `label` (test only, 0: none): every row is told this loop total.
++bool build_loop_table(const LoopShape& s, const LoopWeights& w, float* out, std::string& err, int label = 0);
+ 
+ }  // namespace basalt::models::dory2
+diff --git a/src/models/dory2/model.cpp b/src/models/dory2/model.cpp
+index 5b03ac9db..0aefc749e 100644
+--- a/src/models/dory2/model.cpp
++++ b/src/models/dory2/model.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -588,7 +589,23 @@ model::Result Dory2Model::attach(const model::LoadRequest&, std::vector<std::uni
+ 
+     const size_t table_n = shape.table_floats(g.default_loops);
+     std::vector<float> table(table_n);
+-    if (!build_loop_table(shape, lw, table.data(), err)) return {model::Status::Error, "dory2: " + err};
++    // Test only: the loop total the model is told, beside the loops it runs (--loops). Unset: the true one.
++    int label = 0;
++    if (const char* v = std::getenv("BASALT_DORY_LOOP_LABEL")) {
++        label = std::atoi(v);
++        if (label < 1 || label > g.default_loops)
++            return {model::Status::Refused, "dory2: BASALT_DORY_LOOP_LABEL must be 1.." + std::to_string(g.default_loops)};
++    }
++    // Test only: the same for the output block alone, which then takes that total's own last row; the loops keep the true rows.
++    weights_.out_label = 0;
++    if (const char* v = std::getenv("BASALT_DORY_OUT_LABEL")) {
++        weights_.out_label = std::atoi(v);
++        if (label || weights_.out_label < 1 || weights_.out_label > g.default_loops)
++            return {model::Status::Refused, "dory2: BASALT_DORY_OUT_LABEL must be 1.." + std::to_string(g.default_loops) + ", without BASALT_DORY_LOOP_LABEL"};
++    }
++    basalt::log::info("basalt dory2", "loop label: %s", label ? ("told a total of " + std::to_string(label)).c_str() :
++                      weights_.out_label ? ("output block alone told " + std::to_string(weights_.out_label)).c_str() : "the true one");
++    if (!build_loop_table(shape, lw, table.data(), err, label)) return {model::Status::Error, "dory2: " + err};
+     if (cudaMemcpy(const_cast<float*>(weights_.loop_table), table.data(), table_n * sizeof(float), cudaMemcpyHostToDevice) !=
+         cudaSuccess)
+         return {model::Status::Error, "dory2: cannot upload the loop table"};
+diff --git a/src/models/dory2/weights.hpp b/src/models/dory2/weights.hpp
+index c935b8ce6..034b5a15e 100644
+--- a/src/models/dory2/weights.hpp
++++ b/src/models/dory2/weights.hpp
+@@ -31,6 +31,7 @@ struct Weights {
+     const float *state_update_bias = nullptr;
+     const float* alpha = nullptr;        ///< softplus(state_alpha)
+     const float* loop_table = nullptr;   ///< build_loop_table's rows (LoopShape offsets)
++    int out_label = 0;                   ///< test only: the output block takes the last row of this loop total (0: the pass's own)
+ };
+ 
+ /// The instances a run of `loops` loops executes: input layers once, recurrent layers once a loop, output layers once.
+diff --git a/tests/models/dory2/loop_table_test.cpp b/tests/models/dory2/loop_table_test.cpp
+index 31b7cf09c..85a2d74c0 100644
+--- a/tests/models/dory2/loop_table_test.cpp
++++ b/tests/models/dory2/loop_table_test.cpp
+@@ -132,13 +132,14 @@ int main() {
+ 
+     std::vector<float> table(s.table_floats(s.default_loops));
+     std::string err;
+-    check(build_loop_table(s, w, table.data(), err), err.c_str());
++    for (const int label : {0, 1, 2, 3, 4}) {
++    check(build_loop_table(s, w, table.data(), err, label), err.c_str());
+     int next = 0;
+     for (int n = 1; n <= s.default_loops; ++n)
+         for (int k = 0; k < n; ++k) {
+             check(LoopShape::row(n, k) == next++, "rows are dense, in order of n then k");
+             std::vector<double> x;
+-            for (const double v : {(k + 1.0) / n, std::min(n, 3) / 3.0})
++            for (const double v : {(k + 1.0) / n, std::min(label ? label : n, 3) / 3.0})
+                 for (const bool sine : {false, true})
+                     for (int i = 0; i < 4; ++i) {
+                         const double a = v * std::pow(100.0, 1.0 - i / 4.0);
+@@ -160,7 +161,18 @@ int main() {
+             compare(r + s.exit_off(), linear(ex, c), k == 0 ? 1 : 0);
+         }
+     check((size_t) next == LoopShape::rows(s.default_loops), "row count");
+-    std::printf("loop table: %d rows, max relative error %.2e\n", next, worst);
++    std::printf("loop table, label %d: %d rows, max relative error %.2e\n", label, next, worst);
++    }
++    // a label equal to the loops run changes nothing, any other changes that row
++    std::vector<float> plain(table.size());
++    check(build_loop_table(s, w, plain.data(), err), "plain table");
++    for (int label = 1; label <= 3; ++label) {
++        check(build_loop_table(s, w, table.data(), err, label), "labelled table");
++        for (int n = 1; n <= 3; ++n) {
++            const size_t at = (size_t) LoopShape::row(n, 0) * s.row_floats(), len = (size_t) n * s.row_floats();
++            check(std::equal(table.begin() + at, table.begin() + at + len, plain.begin() + at) == (label == n), "label against the loops run");
++        }
++    }
+     check(worst < 1e-5, "loop table against the double reference");
+ 
+     LoopWeights bad = w;
